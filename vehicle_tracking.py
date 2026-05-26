@@ -1,488 +1,466 @@
+"""
+Program Pelacakan Objek - CVL Assignment 04
+============================================
+Kenji Ratanaputra | 24/534421/PA/22664
+Penglihatan Komputer Analisis Citra - UGM
+
+Dua metode pelacakan (whitebox):
+  1. Template Matching berbasis SSD
+  2. Optical Flow Lucas-Kanade (single-scale)
+"""
+
 import cv2
 import numpy as np
 import time
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
 import os
 
-from core_tracking import (
-    TrackingResult, compute_ssd, compute_iou, lucas_kanade_flow
+from src.algoritma_tracking import (
+    HasilTracking,
+    hitung_ssd,
+    hitung_iou,
+    optical_flow_lucas_kanade,
 )
 
-# ============================================================
-# KONFIGURASI
-# ============================================================
-VIDEO_PATH = "dataset/video.mp4"       
-INITIAL_ROI = (300, 200, 80, 60)       
-INTERACTIVE_ROI = False                 
-MAX_FRAMES = 200
+# ──────────────────────────────────────────
+#  KONFIGURASI
+# ──────────────────────────────────────────
+KONFIGURASI = {
+    "video_input"      : "dataset/video.mp4",
+    "roi_awal"         : (300, 200, 80, 60),   # (x, y, lebar, tinggi)
+    "roi_interaktif"   : False,                 # Ganti True untuk pilih manual
+    "maks_frame"       : 200,
+    "margin_pencarian" : 50,                    # px di sekitar posisi terakhir
+    "alpha_template"   : 0.8,                   # Bobot update template
+    "ukuran_jendela_lk": 5,                     # Jendela KxK untuk LK
+    "maks_geser_lk"    : 40,                    # Batas shift per frame
+    "min_titik_fitur"  : 5,                     # Minimum titik sebelum re-detect
+    "output_template"  : "output/pelacakan_template.mp4",
+    "output_optflow"   : "output/pelacakan_optflow.mp4",
+    "output_komparasi" : "output/pelacakan_komparasi.mp4",
+}
 
-OUTPUT_TEMPLATE = "output/output_template.mp4"
-OUTPUT_OPTFLOW = "output/output_optflow.mp4"
-OUTPUT_COMPARISON = "output/output_comparison.mp4"
-REPORT_PATH = "output/tracking_report.png"
-
-# Pastikan folder output ada
 os.makedirs("output", exist_ok=True)
 
 
-# ============================================================
-# ROI SELECTION
-# ============================================================
-def select_roi(video_path, interactive, default_roi):
-    """Pilih Region of Interest pada frame pertama."""
-    cap = cv2.VideoCapture(video_path)
-    ret, frame = cap.read()
+# ──────────────────────────────────────────
+#  PILIH ROI
+# ──────────────────────────────────────────
+def pilih_roi(cfg: dict) -> tuple:
+    cap = cv2.VideoCapture(cfg["video_input"])
+    ok, frame = cap.read()
     cap.release()
+    if not ok:
+        raise RuntimeError(f"Gagal membaca: {cfg['video_input']}")
 
-    if not ret:
-        raise ValueError(f"Tidak bisa membaca video: {video_path}")
-
-    if interactive:
-        print("Klik-drag untuk pilih area objek, lalu tekan ENTER")
-        roi = cv2.selectROI("Pilih Objek (ENTER = konfirmasi)", frame)
+    if cfg["roi_interaktif"]:
+        print("Klik-drag untuk pilih objek, lalu tekan ENTER")
+        roi = cv2.selectROI("Pilih Objek", frame)
         cv2.destroyAllWindows()
-        if roi == (0, 0, 0, 0):
-            print("ROI tidak dipilih, menggunakan default.")
-            return default_roi
-        return roi
-    else:
-        return default_roi
+        return roi if roi != (0, 0, 0, 0) else cfg["roi_awal"]
+
+    return cfg["roi_awal"]
 
 
-# ============================================================
-# TEMPLATE-BASED TRACKING (menggunakan SSD whitebox)
-# ============================================================
-def run_template_tracking(video_path, initial_roi, max_frames=None,
-                          output_path=None):
+# ──────────────────────────────────────────
+#  TRACKER 1 — TEMPLATE MATCHING (SSD)
+# ──────────────────────────────────────────
+def jalankan_template_tracking(cfg: dict, roi: tuple) -> HasilTracking:
     """
-    Template Matching: geser potongan gambar (template) ke area pencarian,
-    cari posisi dengan SSD terkecil → posisi objek berikutnya.
-
-    Whitebox: menggunakan compute_ssd() manual, BUKAN cv2.matchTemplate().
+    Melacak objek dengan mencocokkan template menggunakan SSD (whitebox).
+    SSD(i,j) = Σ [I(x+i,y+j) - T(x,y)]²  →  posisi minimum = match terbaik.
     """
-    result = TrackingResult(method_name='Template Matching (SSD)')
-    cap = cv2.VideoCapture(video_path)
+    hasil = HasilTracking(nama_metode="Template Matching (SSD)")
+    cap   = cv2.VideoCapture(cfg["video_input"])
+    fps_v = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    W     = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    H     = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-    fps_video = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    penulis = None
+    if cfg["output_template"]:
+        fourcc  = cv2.VideoWriter_fourcc(*"mp4v")
+        penulis = cv2.VideoWriter(cfg["output_template"], fourcc, fps_v, (W, H))
 
-    writer = None
-    if output_path:
-        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-        writer = cv2.VideoWriter(output_path, fourcc, fps_video, (W, H))
-
-    ret, first_frame = cap.read()
-    x, y, w, h = initial_roi
-    gray_first = cv2.cvtColor(first_frame, cv2.COLOR_BGR2GRAY)
-    template = gray_first[y:y+h, x:x+w].copy().astype(np.float64)
-    current_box = initial_roi
-    frame_count = 0
-
-    # Search margin: area pencarian lokal di sekitar posisi terakhir
-    margin = 50
+    # Inisialisasi template dari frame pertama
+    _, f0      = cap.read()
+    x, y, w, h = roi
+    g0         = cv2.cvtColor(f0, cv2.COLOR_BGR2GRAY)
+    template   = g0[y:y+h, x:x+w].astype(np.float64)
+    bbox_kini  = roi
+    margin     = cfg["margin_pencarian"]
+    ssd_batas  = h * w * 2500        # Threshold SSD
+    n_frame    = 0
 
     while True:
-        ret, frame = cap.read()
-        if not ret or (max_frames and frame_count >= max_frames):
+        ok, frame = cap.read()
+        if not ok or (cfg["maks_frame"] and n_frame >= cfg["maks_frame"]):
             break
 
-        t0 = time.time()
+        t0   = time.time()
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-        cx, cy = current_box[0], current_box[1]
-        # Batasi area pencarian (local search window)
-        sx1 = max(0, cx - margin)
-        sy1 = max(0, cy - margin)
-        sx2 = min(W, cx + w + margin)
-        sy2 = min(H, cy + h + margin)
-        search = gray[sy1:sy2, sx1:sx2].astype(np.float64)
+        cx, cy = bbox_kini[0], bbox_kini[1]
+        sx1 = max(0, cx - margin);  sy1 = max(0, cy - margin)
+        sx2 = min(W, cx+w+margin);  sy2 = min(H, cy+h+margin)
+        area = gray[sy1:sy2, sx1:sx2]
 
-        success = False
-        matched_box = current_box
+        berhasil  = False
+        bbox_baru = bbox_kini
 
-        if search.shape[0] > template.shape[0] and search.shape[1] > template.shape[1]:
-            # WHITEBOX: SSD manual
-            ssd_map = compute_ssd(template, search)
-            min_val = np.min(ssd_map)
-            min_loc = np.unravel_index(np.argmin(ssd_map), ssd_map.shape)
+        if area.shape[0] > h and area.shape[1] > w:
+            peta = hitung_ssd(template, area)           # ← WHITEBOX
+            nilai_min = peta.min()
+            lok   = np.unravel_index(peta.argmin(), peta.shape)
 
-            # Threshold: jika SSD terlalu besar → target hilang
-            ssd_threshold = template.shape[0] * template.shape[1] * 2500
-            if min_val < ssd_threshold:
-                new_y = sy1 + min_loc[0]
-                new_x = sx1 + min_loc[1]
-                matched_box = (new_x, new_y, w, h)
-                current_box = matched_box
-                success = True
+            if nilai_min < ssd_batas:
+                nx, ny    = sx1 + lok[1], sy1 + lok[0]
+                bbox_baru = (nx, ny, w, h)
+                bbox_kini = bbox_baru
+                berhasil  = True
 
-                # Update template setiap 10 frame
-                if frame_count % 10 == 0:
-                    ny1 = max(0, new_y)
-                    ny2 = min(H, new_y + h)
-                    nx1 = max(0, new_x)
-                    nx2 = min(W, new_x + w)
-                    new_tmpl = gray[ny1:ny2, nx1:nx2].astype(np.float64)
-                    if new_tmpl.shape == template.shape:
-                        template = 0.8 * template + 0.2 * new_tmpl
+                if n_frame % 10 == 0:
+                    patch = gray[max(0,ny):min(H,ny+h), max(0,nx):min(W,nx+w)]
+                    if patch.shape == template.shape:
+                        alpha    = cfg["alpha_template"]
+                        template = alpha * template + (1 - alpha) * patch.astype(np.float64)
 
-        fps = 1.0 / (time.time() - t0 or 1e-9)
-        pos = (matched_box[0] + w // 2, matched_box[1] + h // 2)
-        result.add(pos, matched_box, fps, success)
+        fps_kini = 1.0 / (time.time() - t0 + 1e-9)
+        posisi   = (bbox_baru[0]+w//2, bbox_baru[1]+h//2)
+        hasil.tambah(posisi, bbox_baru, fps_kini, berhasil)
 
         # Visualisasi
-        out_frame = frame.copy()
-        bx, by, bw, bh = [int(v) for v in matched_box]
-        color = (0, 220, 0) if success else (0, 0, 220)
-        cv2.rectangle(out_frame, (bx, by), (bx + bw, by + bh), color, 2)
-        label = f'Template SSD | {fps:.0f} FPS'
-        cv2.putText(out_frame, label, (10, 28),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
-        cv2.putText(out_frame, f'Frame: {frame_count} | Success: {result.success_rate:.0f}%',
-                    (10, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
+        out = frame.copy()
+        bx, by, bw, bh = [int(v) for v in bbox_baru]
+        warna = (0, 210, 0) if berhasil else (0, 0, 200)
+        cv2.rectangle(out, (bx, by), (bx+bw, by+bh), warna, 2)
+        cv2.putText(out, f"Template SSD | {fps_kini:.0f} FPS",
+                    (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (50, 255, 50), 2)
+        cv2.putText(out, f"Frame {n_frame} | Keberhasilan: {hasil.tingkat_keberhasilan:.0f}%",
+                    (10, 54), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 255, 200), 1)
 
-        if writer:
-            writer.write(out_frame)
+        if penulis:
+            penulis.write(out)
 
-        frame_count += 1
-        if frame_count % 50 == 0:
-            print(f'   [Template] Frame {frame_count}/{max_frames} | '
-                  f'avg FPS: {result.avg_fps:.1f} | '
-                  f'success: {result.success_rate:.0f}%')
+        n_frame += 1
+        if n_frame % 50 == 0:
+            print(f"  [Template] Frame {n_frame}/{cfg['maks_frame']} | "
+                  f"FPS rata: {hasil.rata_fps:.1f} | "
+                  f"Keberhasilan: {hasil.tingkat_keberhasilan:.0f}%")
 
     cap.release()
-    if writer:
-        writer.release()
-        print(f'   Video disimpan: {output_path}')
+    if penulis:
+        penulis.release()
+    print(f"  Template selesai — {n_frame} frame | "
+          f"FPS: {hasil.rata_fps:.1f} | "
+          f"Keberhasilan: {hasil.tingkat_keberhasilan:.1f}%")
+    return hasil
 
-    print(f'Template selesai | {frame_count} frame | '
-          f'avg FPS: {result.avg_fps:.1f} | success: {result.success_rate:.1f}%')
-    return result
 
-
-# ============================================================
-# OPTICAL FLOW TRACKING (menggunakan Lucas-Kanade whitebox)
-# ============================================================
-def run_optical_flow_tracking(video_path, initial_roi, max_frames=None,
-                              output_path=None):
+# ──────────────────────────────────────────
+#  TRACKER 2 — OPTICAL FLOW (LUCAS-KANADE)
+# ──────────────────────────────────────────
+def jalankan_optflow_tracking(cfg: dict, roi: tuple) -> HasilTracking:
     """
-    Lucas-Kanade Optical Flow dengan anti-drift protection.
-
-    Whitebox: menggunakan lucas_kanade_flow() manual, BUKAN cv2.calcOpticalFlowPyrLK().
-    Deteksi fitur: cv2.goodFeaturesToTrack() (diizinkan per instruksi).
+    Melacak objek dengan estimasi pergerakan titik fitur (LK whitebox).
+    Penyelesaian: A^T A [u,v]^T = A^T b  →  invers manual matriks 2×2.
     """
-    result = TrackingResult(method_name='Optical Flow (Lucas-Kanade)')
-    cap = cv2.VideoCapture(video_path)
+    hasil = HasilTracking(nama_metode="Optical Flow (Lucas-Kanade)")
+    cap   = cv2.VideoCapture(cfg["video_input"])
+    fps_v = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    W     = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    H     = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-    fps_video = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    penulis = None
+    if cfg["output_optflow"]:
+        fourcc  = cv2.VideoWriter_fourcc(*"mp4v")
+        penulis = cv2.VideoWriter(cfg["output_optflow"], fourcc, fps_v, (W, H))
 
-    writer = None
-    if output_path:
-        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-        writer = cv2.VideoWriter(output_path, fourcc, fps_video, (W, H))
+    _, f0       = cap.read()
+    x, y, w, h  = roi
+    gray_lama   = cv2.cvtColor(f0, cv2.COLOR_BGR2GRAY)
 
-    ret, first_frame = cap.read()
-    x, y, w, h = initial_roi
+    # Deteksi titik fitur awal di dalam ROI (Shi-Tomasi / Harris)
+    param_fitur = dict(maxCorners=50, qualityLevel=0.1, minDistance=5, blockSize=7)
+    topeng      = np.zeros_like(gray_lama)
+    topeng[y:y+h, x:x+w] = 255
+    titik_kini  = cv2.goodFeaturesToTrack(gray_lama, mask=topeng, **param_fitur)
 
-    prev_gray = cv2.cvtColor(first_frame, cv2.COLOR_BGR2GRAY)
-
-    # Deteksi titik fitur di dalam ROI (cv2.goodFeaturesToTrack — diizinkan)
-    feature_params = dict(maxCorners=50, qualityLevel=0.1,
-                          minDistance=5, blockSize=7)
-    mask = np.zeros_like(prev_gray)
-    mask[y:y+h, x:x+w] = 255
-    prev_pts = cv2.goodFeaturesToTrack(prev_gray, mask=mask, **feature_params)
-
-    current_box = initial_roi
-    last_valid_box = initial_roi
-    frame_count = 0
-    trail = []
-    MAX_SHIFT = 40
+    bbox_kini   = roi
+    bbox_valid  = roi
+    jejak       = []
+    GESER_MAKS  = cfg["maks_geser_lk"]
+    n_frame     = 0
 
     while True:
-        ret, frame = cap.read()
-        if not ret or (max_frames and frame_count >= max_frames):
+        ok, frame = cap.read()
+        if not ok or (cfg["maks_frame"] and n_frame >= cfg["maks_frame"]):
             break
 
-        t0 = time.time()
-        curr_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        out_frame = frame.copy()
-        success = False
-        matched_box = current_box
+        t0        = time.time()
+        gray_baru = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        out       = frame.copy()
+        berhasil  = False
+        bbox_baru = bbox_kini
 
-        if prev_pts is not None and len(prev_pts) > 0:
-            # WHITEBOX: Lucas-Kanade manual
-            next_pts, status = lucas_kanade_flow(
-                prev_gray, curr_gray, prev_pts, win_size=5
+        if titik_kini is not None and len(titik_kini) > 0:
+            # ← WHITEBOX: Lucas-Kanade manual
+            titik_prediksi, status = optical_flow_lucas_kanade(
+                gray_lama, gray_baru, titik_kini,
+                ukuran_jendela=cfg["ukuran_jendela_lk"]
             )
+            mask_ok   = status.flatten() == 1
+            baik_lama = titik_kini[mask_ok]
+            baik_baru = titik_prediksi[mask_ok]
 
-            if next_pts is not None:
-                good_prev = prev_pts[status.flatten() == 1]
-                good_next = next_pts[status.flatten() == 1]
+            if len(baik_baru) > 3:
+                dx = float(np.median(baik_baru[:, 0, 0] - baik_lama[:, 0, 0]))
+                dy = float(np.median(baik_baru[:, 0, 1] - baik_lama[:, 0, 1]))
+                geser = np.hypot(dx, dy)
 
-                if len(good_next) > 3:
-                    # Hitung median displacement
-                    dx = np.median(good_next[:, 0, 0] - good_prev[:, 0, 0])
-                    dy = np.median(good_next[:, 0, 1] - good_prev[:, 0, 1])
-                    shift = np.sqrt(dx**2 + dy**2)
+                nx = int(np.clip(bbox_kini[0] + dx, 0, W - w))
+                ny = int(np.clip(bbox_kini[1] + dy, 0, H - h))
+                kandidat = (nx, ny, w, h)
 
-                    bx = int(np.clip(current_box[0] + dx, 0, W - w))
-                    by = int(np.clip(current_box[1] + dy, 0, H - h))
-                    candidate_box = (bx, by, w, h)
+                if hitung_iou(bbox_kini, kandidat) > 0.3 and geser < GESER_MAKS:
+                    bbox_baru  = kandidat
+                    bbox_kini  = bbox_baru
+                    bbox_valid = bbox_kini
+                    titik_kini = baik_baru.reshape(-1, 1, 2)
+                    berhasil   = True
 
-                    overlap = compute_iou(current_box, candidate_box)
-
-                    if overlap > 0.3 and shift < MAX_SHIFT:
-                        matched_box = candidate_box
-                        current_box = matched_box
-                        last_valid_box = current_box
-                        prev_pts = good_next.reshape(-1, 1, 2)
-                        success = True
-                    else:
-                        current_box = last_valid_box
-                        matched_box = last_valid_box
-                        prev_pts = None
+                    # Gambar titik fitur
+                    for pt in titik_kini:
+                        cv2.circle(out, (int(pt[0,0]), int(pt[0,1])), 3, (0, 200, 255), -1)
                 else:
-                    prev_pts = None
+                    bbox_kini  = bbox_valid
+                    bbox_baru  = bbox_valid
+                    titik_kini = None
             else:
-                prev_pts = None
+                titik_kini = None
 
-        # Re-detect features jika perlu
-        if frame_count % 30 == 0 or prev_pts is None or \
-                (prev_pts is not None and len(prev_pts) < 5):
-            ref_mask = np.zeros_like(curr_gray)
-            bx2, by2 = current_box[0], current_box[1]
-            ref_mask[max(0, by2):min(H, by2+h),
-                     max(0, bx2):min(W, bx2+w)] = 255
-            new_pts = cv2.goodFeaturesToTrack(curr_gray, mask=ref_mask,
-                                              **feature_params)
-            if new_pts is not None:
-                prev_pts = new_pts
+        # Re-deteksi titik fitur jika habis atau berkala
+        if n_frame % 30 == 0 or titik_kini is None or len(titik_kini) < cfg["min_titik_fitur"]:
+            mx, my = bbox_kini[0], bbox_kini[1]
+            topeng2 = np.zeros_like(gray_baru)
+            topeng2[max(0,my):min(H,my+h), max(0,mx):min(W,mx+w)] = 255
+            titik_baru = cv2.goodFeaturesToTrack(gray_baru, mask=topeng2, **param_fitur)
+            if titik_baru is not None:
+                titik_kini = titik_baru
 
-        prev_gray = curr_gray.copy()
+        gray_lama = gray_baru.copy()
 
-        # Visualisasi
-        mbx, mby, mbw, mbh = [int(v) for v in matched_box]
+        # Jejak pergerakan
+        tengah = (bbox_baru[0]+w//2, bbox_baru[1]+h//2)
+        jejak.append(tengah)
+        if len(jejak) > 50:
+            jejak.pop(0)
+        for i in range(1, len(jejak)):
+            a = i / len(jejak)
+            cv2.line(out, jejak[i-1], jejak[i],
+                     (int(0*a), int(180*a), int(255*a)), 2)
 
-        if prev_pts is not None and success:
-            for pt in prev_pts:
-                px_d, py_d = int(pt[0][0]), int(pt[0][1])
-                cv2.circle(out_frame, (px_d, py_d), 3, (0, 200, 255), -1)
+        bx, by, bw, bh = [int(v) for v in bbox_baru]
+        warna = (0, 165, 255) if berhasil else (0, 0, 200)
+        cv2.rectangle(out, (bx, by), (bx+bw, by+bh), warna, 2)
 
-        center = (mbx + w // 2, mby + h // 2)
-        trail.append(center)
-        if len(trail) > 40:
-            trail.pop(0)
-        for i in range(1, len(trail)):
-            alpha = i / len(trail)
-            cv2.line(out_frame, trail[i-1], trail[i],
-                     (int(255*alpha), int(100*alpha), 0), 2)
+        fps_kini = 1.0 / (time.time() - t0 + 1e-9)
+        posisi   = tengah
+        hasil.tambah(posisi, bbox_baru, fps_kini, berhasil)
 
-        color = (0, 200, 255) if success else (0, 0, 220)
-        cv2.rectangle(out_frame, (mbx, mby), (mbx+mbw, mby+mbh), color, 2)
+        cv2.putText(out, f"Optical Flow LK | {fps_kini:.0f} FPS",
+                    (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 200, 255), 2)
+        cv2.putText(out, f"Frame {n_frame} | Keberhasilan: {hasil.tingkat_keberhasilan:.0f}%",
+                    (10, 54), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (150, 230, 255), 1)
+        if not berhasil:
+            cv2.putText(out, "DRIFT/HILANG", (10, 80),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 220), 2)
 
-        fps = 1.0 / (time.time() - t0 or 1e-9)
-        label = f'Optical Flow LK | {fps:.0f} FPS'
-        cv2.putText(out_frame, label, (10, 28),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
-        cv2.putText(out_frame, f'Frame: {frame_count} | Success: {result.success_rate:.0f}%',
-                    (10, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
+        if penulis:
+            penulis.write(out)
 
-        if not success:
-            cv2.putText(out_frame, 'DRIFT/LOST',
-                        (10, 85), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 220), 2)
-
-        pos = (matched_box[0] + w // 2, matched_box[1] + h // 2)
-        result.add(pos, matched_box, fps, success)
-
-        if writer:
-            writer.write(out_frame)
-
-        frame_count += 1
-        if frame_count % 50 == 0:
-            print(f'   [OptFlow] Frame {frame_count}/{max_frames} | '
-                  f'avg FPS: {result.avg_fps:.1f} | '
-                  f'success: {result.success_rate:.0f}%')
+        n_frame += 1
+        if n_frame % 50 == 0:
+            print(f"  [OptFlow]  Frame {n_frame}/{cfg['maks_frame']} | "
+                  f"FPS rata: {hasil.rata_fps:.1f} | "
+                  f"Keberhasilan: {hasil.tingkat_keberhasilan:.0f}%")
 
     cap.release()
-    if writer:
-        writer.release()
-        print(f'   Video disimpan: {output_path}')
+    if penulis:
+        penulis.release()
+    print(f"  OptFlow selesai — {n_frame} frame | "
+          f"FPS: {hasil.rata_fps:.1f} | "
+          f"Keberhasilan: {hasil.tingkat_keberhasilan:.1f}%")
+    return hasil
 
-    print(f'Optical Flow selesai | {frame_count} frame | '
-          f'avg FPS: {result.avg_fps:.1f} | success: {result.success_rate:.1f}%')
-    return result
 
+# ──────────────────────────────────────────
+#  VIDEO KOMPARASI BERDAMPINGAN
+# ──────────────────────────────────────────
+def buat_video_komparasi(cfg: dict, hasil_t: HasilTracking,
+                         hasil_o: HasilTracking, roi: tuple):
+    cap   = cv2.VideoCapture(cfg["video_input"])
+    fps_v = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    W     = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    H     = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-# ============================================================
-# SIDE-BY-SIDE COMPARISON VIDEO
-# ============================================================
-def export_side_by_side(video_path, template_res, optical_res,
-                        initial_roi, output_path, max_frames=None):
-    """Buat video perbandingan: Template (kiri) vs Optical Flow (kanan)."""
-    cap = cv2.VideoCapture(video_path)
-    fps_video = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    fourcc  = cv2.VideoWriter_fourcc(*"mp4v")
+    penulis = cv2.VideoWriter(cfg["output_komparasi"], fourcc, fps_v, (W*2, H))
 
-    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-    writer = cv2.VideoWriter(output_path, fourcc, fps_video, (W * 2, H))
+    _, w, h = roi[0], roi[2], roi[3]
+    n = min(len(hasil_t.daftar_bbox), len(hasil_o.daftar_bbox), cfg["maks_frame"] or 999)
+    cap.read()   # skip frame init
+    i = 0
 
-    x, y, w, h = initial_roi
-    n = min(len(template_res.boxes), len(optical_res.boxes),
-            max_frames or 999999)
-    # Skip first frame (used for init)
-    ret, _ = cap.read()
-    frame_count = 0
-
-    while frame_count < n:
-        ret, frame = cap.read()
-        if not ret:
+    while i < n:
+        ok, frame = cap.read()
+        if not ok:
             break
+        kiri  = frame.copy()
+        kanan = frame.copy()
 
-        left = frame.copy()
-        right = frame.copy()
-
-        # Template result (kiri)
-        tb = template_res.boxes[frame_count]
-        ts = template_res.success_flags[frame_count]
+        tb = hasil_t.daftar_bbox[i]
         bx, by, bw, bh = [int(v) for v in tb]
-        tc = (0, 220, 0) if ts else (0, 0, 220)
-        cv2.rectangle(left, (bx, by), (bx+bw, by+bh), tc, 2)
-        cv2.putText(left, f'TEMPLATE SSD | {template_res.fps_values[frame_count]:.0f} FPS',
-                    (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 220, 0), 2)
+        warna_t = (0, 210, 0) if hasil_t.daftar_status[i] else (0, 0, 200)
+        cv2.rectangle(kiri, (bx, by), (bx+bw, by+bh), warna_t, 2)
+        cv2.putText(kiri, f"Template SSD | {hasil_t.daftar_fps[i]:.0f} FPS",
+                    (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (50, 255, 50), 2)
+        cv2.line(kiri, (W-2, 0), (W-2, H), (255, 255, 255), 3)
 
-        # Optical Flow result (kanan)
-        ob = optical_res.boxes[frame_count]
-        os_flag = optical_res.success_flags[frame_count]
+        ob = hasil_o.daftar_bbox[i]
         bx, by, bw, bh = [int(v) for v in ob]
-        oc = (0, 165, 255) if os_flag else (0, 0, 220)
-        cv2.rectangle(right, (bx, by), (bx+bw, by+bh), oc, 2)
-        cv2.putText(right, f'OPTICAL FLOW LK | {optical_res.fps_values[frame_count]:.0f} FPS',
-                    (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 165, 255), 2)
+        warna_o = (0, 165, 255) if hasil_o.daftar_status[i] else (0, 0, 200)
+        cv2.rectangle(kanan, (bx, by), (bx+bw, by+bh), warna_o, 2)
+        cv2.putText(kanan, f"Optical Flow LK | {hasil_o.daftar_fps[i]:.0f} FPS",
+                    (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 200, 255), 2)
 
-        cv2.line(left, (W-2, 0), (W-2, H), (255, 255, 255), 2)
-
-        combined = np.hstack([left, right])
-        cv2.putText(combined, f'Frame {frame_count}',
-                    (W - 50, H - 15), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
-        writer.write(combined)
-        frame_count += 1
+        gabungan = np.hstack([kiri, kanan])
+        cv2.putText(gabungan, f"Frame {i}", (W-45, H-12),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (180, 180, 180), 1)
+        penulis.write(gabungan)
+        i += 1
 
     cap.release()
-    writer.release()
-    print(f'Video perbandingan disimpan: {output_path}')
+    penulis.release()
+    print(f"  Video komparasi disimpan: {cfg['output_komparasi']}")
 
 
-# ============================================================
-# REPORT GENERATION
-# ============================================================
-def generate_report(template_res, optical_res, output_path):
-    """Generate tracking comparison report as PNG."""
-    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
-    fig.suptitle('Tracking Comparison Report\nTemplate Matching (SSD) vs Optical Flow (Lucas-Kanade)',
-                 fontsize=14, fontweight='bold')
+# ──────────────────────────────────────────
+#  TAMPILKAN GRAFIK (untuk di-screenshot)
+# ──────────────────────────────────────────
+def tampilkan_grafik(hasil_t: HasilTracking, hasil_o: HasilTracking):
+    """
+    Tampilkan grafik perbandingan performa di layar.
+    Screenshot hasilnya secara manual untuk laporan.
+    """
+    nt = len(hasil_t.daftar_fps)
+    no = len(hasil_o.daftar_fps)
 
-    n_t = len(template_res.fps_values)
-    n_o = len(optical_res.fps_values)
+    fig = plt.figure(figsize=(14, 10), facecolor="#1a1a2e")
+    fig.suptitle("Laporan Perbandingan Pelacakan Objek\n"
+                 "Template Matching (SSD) vs Optical Flow (Lucas-Kanade)",
+                 fontsize=14, color="white", fontweight="bold", y=0.98)
 
-    # 1. FPS Comparison
-    ax = axes[0, 0]
-    ax.plot(range(n_t), template_res.fps_values, 'g-', alpha=0.7, label='Template')
-    ax.plot(range(n_o), optical_res.fps_values, 'b-', alpha=0.7, label='Optical Flow')
-    ax.set_title('FPS per Frame')
-    ax.set_xlabel('Frame')
-    ax.set_ylabel('FPS')
-    ax.legend()
-    ax.grid(True, alpha=0.3)
+    gs = gridspec.GridSpec(2, 2, figure=fig, hspace=0.4, wspace=0.3)
 
-    # 2. Trajectory X
-    ax = axes[0, 1]
-    tx = [p[0] for p in template_res.positions]
-    ox = [p[0] for p in optical_res.positions]
-    ax.plot(range(n_t), tx, 'g-', label='Template X')
-    ax.plot(range(n_o), ox, 'b-', label='OptFlow X')
-    ax.set_title('Trajectory (X position)')
-    ax.set_xlabel('Frame')
-    ax.set_ylabel('X (pixel)')
-    ax.legend()
-    ax.grid(True, alpha=0.3)
+    warna_tmpl = "#2ecc71"
+    warna_opt  = "#3498db"
+    bg_ax      = "#16213e"
 
-    # 3. Trajectory Y
-    ax = axes[1, 0]
-    ty = [p[1] for p in template_res.positions]
-    oy = [p[1] for p in optical_res.positions]
-    ax.plot(range(n_t), ty, 'g-', label='Template Y')
-    ax.plot(range(n_o), oy, 'b-', label='OptFlow Y')
-    ax.set_title('Trajectory (Y position)')
-    ax.set_xlabel('Frame')
-    ax.set_ylabel('Y (pixel)')
-    ax.legend()
-    ax.grid(True, alpha=0.3)
+    # 1. FPS per frame
+    ax1 = fig.add_subplot(gs[0, 0], facecolor=bg_ax)
+    ax1.plot(range(nt), hasil_t.daftar_fps, color=warna_tmpl, alpha=0.8,
+             linewidth=1.2, label=f"Template (rata: {hasil_t.rata_fps:.1f})")
+    ax1.plot(range(no), hasil_o.daftar_fps, color=warna_opt, alpha=0.8,
+             linewidth=1.2, label=f"Optical Flow (rata: {hasil_o.rata_fps:.1f})")
+    ax1.set_title("FPS per Frame", color="white")
+    ax1.set_xlabel("Frame", color="white"); ax1.set_ylabel("FPS", color="white")
+    ax1.tick_params(colors="white"); ax1.legend(facecolor="#0f3460", labelcolor="white")
+    ax1.grid(True, alpha=0.15)
 
-    # 4. Summary Table
-    ax = axes[1, 1]
-    ax.axis('off')
-    table_data = [
-        ['Metric', 'Template (SSD)', 'Optical Flow (LK)'],
-        ['Avg FPS', f'{template_res.avg_fps:.1f}', f'{optical_res.avg_fps:.1f}'],
-        ['Success Rate', f'{template_res.success_rate:.1f}%', f'{optical_res.success_rate:.1f}%'],
-        ['Total Frames', str(n_t), str(n_o)],
+    # 2. Trajektori X
+    ax2 = fig.add_subplot(gs[0, 1], facecolor=bg_ax)
+    ax2.plot([p[0] for p in hasil_t.daftar_posisi], color=warna_tmpl, linewidth=1.2,
+             label="Template")
+    ax2.plot([p[0] for p in hasil_o.daftar_posisi], color=warna_opt, linewidth=1.2,
+             label="Optical Flow")
+    ax2.set_title("Trajektori — Posisi X", color="white")
+    ax2.set_xlabel("Frame", color="white"); ax2.set_ylabel("X (piksel)", color="white")
+    ax2.tick_params(colors="white"); ax2.legend(facecolor="#0f3460", labelcolor="white")
+    ax2.grid(True, alpha=0.15)
+
+    # 3. Trajektori Y
+    ax3 = fig.add_subplot(gs[1, 0], facecolor=bg_ax)
+    ax3.plot([p[1] for p in hasil_t.daftar_posisi], color=warna_tmpl, linewidth=1.2,
+             label="Template")
+    ax3.plot([p[1] for p in hasil_o.daftar_posisi], color=warna_opt, linewidth=1.2,
+             label="Optical Flow")
+    ax3.set_title("Trajektori — Posisi Y", color="white")
+    ax3.set_xlabel("Frame", color="white"); ax3.set_ylabel("Y (piksel)", color="white")
+    ax3.tick_params(colors="white"); ax3.legend(facecolor="#0f3460", labelcolor="white")
+    ax3.grid(True, alpha=0.15)
+
+    # 4. Tabel ringkasan
+    ax4 = fig.add_subplot(gs[1, 1], facecolor=bg_ax)
+    ax4.axis("off")
+    data_tabel = [
+        ["Metrik", "Template (SSD)", "Optical Flow (LK)"],
+        ["FPS Rata-rata", f"{hasil_t.rata_fps:.1f}", f"{hasil_o.rata_fps:.1f}"],
+        ["Keberhasilan", f"{hasil_t.tingkat_keberhasilan:.1f}%",
+                         f"{hasil_o.tingkat_keberhasilan:.1f}%"],
+        ["Total Frame",  str(nt), str(no)],
+        ["Pemenang FPS", "—", "✓" if hasil_o.rata_fps > hasil_t.rata_fps else "✓"],
     ]
-    table = ax.table(cellText=table_data, loc='center', cellLoc='center')
-    table.auto_set_font_size(False)
-    table.set_fontsize(11)
-    table.scale(1, 1.8)
-    for i in range(4):
-        table[0, i if i < 3 else 2].set_facecolor('#2c3e50')
-        table[0, i if i < 3 else 2].set_text_props(color='white', fontweight='bold')
-    ax.set_title('Performance Summary')
+    tabel = ax4.table(cellText=data_tabel, loc="center", cellLoc="center")
+    tabel.auto_set_font_size(False); tabel.set_fontsize(10); tabel.scale(1, 2.0)
+    for j in range(3):
+        tabel[0, j].set_facecolor("#e94560")
+        tabel[0, j].set_text_props(color="white", fontweight="bold")
+    for baris in range(1, 5):
+        for col in range(3):
+            tabel[baris, col].set_facecolor("#0f3460")
+            tabel[baris, col].set_text_props(color="white")
+    ax4.set_title("Ringkasan Performa", color="white")
 
-    plt.tight_layout()
-    plt.savefig(output_path, dpi=150, bbox_inches='tight')
-    plt.close()
-    print(f'Report disimpan: {output_path}')
+    plt.savefig("output/grafik_perbandingan.png", dpi=150,
+                bbox_inches="tight", facecolor="#1a1a2e")
+    print("  Grafik disimpan: output/grafik_perbandingan.png")
+
+    try:
+        import matplotlib
+        if matplotlib.get_backend() != 'Agg':
+            plt.show()
+        else:
+            print("  (Mode non-GUI: grafik tidak ditampilkan, hanya disimpan)")
+    except Exception:
+        pass
+    print("\n  >>> Buka output/grafik_perbandingan.png dan screenshot untuk laporan <<<")
 
 
-# ============================================================
-# MAIN
-# ============================================================
-if __name__ == '__main__':
+# ──────────────────────────────────────────
+#  PROGRAM UTAMA
+# ──────────────────────────────────────────
+if __name__ == "__main__":
     print("=" * 60)
-    print("CVL Assignment 04 — Vehicle Tracking")
-    print("Template Matching (SSD) vs Optical Flow (Lucas-Kanade)")
+    print("  PELACAKAN OBJEK — CVL Assignment 04")
+    print("  Kenji Ratanaputra | 24/534421/PA/22664")
     print("=" * 60)
 
-    # 1. Pilih ROI
-    print(f"\nVideo: {VIDEO_PATH}")
-    roi = select_roi(VIDEO_PATH, INTERACTIVE_ROI, INITIAL_ROI)
-    print(f"ROI: x={roi[0]}, y={roi[1]}, w={roi[2]}, h={roi[3]}")
+    roi = pilih_roi(KONFIGURASI)
+    print(f"\nROI: x={roi[0]}, y={roi[1]}, lebar={roi[2]}, tinggi={roi[3]}")
 
-    # 2. Jalankan Template Tracking
-    print(f"\n--- Template Tracking (SSD) ---")
-    template_result = run_template_tracking(
-        VIDEO_PATH, roi, max_frames=MAX_FRAMES, output_path=OUTPUT_TEMPLATE
-    )
+    print("\n[1/3] Menjalankan Template Tracking (SSD) ...")
+    h_template = jalankan_template_tracking(KONFIGURASI, roi)
 
-    # 3. Jalankan Optical Flow Tracking
-    print(f"\n--- Optical Flow Tracking (Lucas-Kanade) ---")
-    optical_result = run_optical_flow_tracking(
-        VIDEO_PATH, roi, max_frames=MAX_FRAMES, output_path=OUTPUT_OPTFLOW
-    )
+    print("\n[2/3] Menjalankan Optical Flow Tracking (LK) ...")
+    h_optflow = jalankan_optflow_tracking(KONFIGURASI, roi)
 
-    # 4. Side-by-side comparison video
-    print(f"\n--- Generating Comparison Video ---")
-    export_side_by_side(
-        VIDEO_PATH, template_result, optical_result,
-        roi, OUTPUT_COMPARISON, max_frames=MAX_FRAMES
-    )
+    print("\n[3/3] Membuat video komparasi & grafik ...")
+    buat_video_komparasi(KONFIGURASI, h_template, h_optflow, roi)
+    tampilkan_grafik(h_template, h_optflow)
 
-    # 5. Generate report
-    print(f"\n--- Generating Report ---")
-    generate_report(template_result, optical_result, REPORT_PATH)
-
-    print(f"\n{'=' * 60}")
-    print("SELESAI!")
-    print(f"{'=' * 60}")
+    print("\n" + "=" * 60)
+    print("  SELESAI! Output tersimpan di folder output/")
+    print("=" * 60)

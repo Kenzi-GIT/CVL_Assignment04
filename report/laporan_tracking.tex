@@ -45,9 +45,9 @@
     \large Whitebox Implementation
 }
 \author{
-    Nama Mahasiswa \\
-    NIM: XXXXXXXXXX \\
-    \textit{Computer Vision Lab — UGM}
+    Kenji Ratanaputra \\
+    NIM: 24/534421/PA/22664 \\
+    \textit{Penglihatan Komputer Analisis Citra — Universitas Gadjah Mada}
 }
 \date{\today}
 
@@ -237,8 +237,18 @@ Kedua algoritma dijalankan pada video yang sama dengan 200 frame dan ROI awal ya
 
 \begin{figure}[H]
     \centering
-    \includegraphics[width=\textwidth]{tracking_report.png}
-    \caption{Perbandingan performa Template Matching (SSD) vs Optical Flow (Lucas-Kanade): FPS per frame, trajectory X dan Y, serta tabel ringkasan.}
+    \fbox{
+        \begin{minipage}{0.92\textwidth}
+            \centering
+            \vspace{1.5cm}
+            \textit{[Screenshot grafik perbandingan dari output program \\
+            \texttt{vehicle\_tracking.py} → \texttt{output/grafik\_perbandingan.png}]}
+            \vspace{1.5cm}
+        \end{minipage}
+    }
+    \caption{Perbandingan performa Template Matching (SSD) vs Optical Flow (Lucas-Kanade):
+    FPS per frame, trajektori posisi X dan Y, serta tabel ringkasan performa.
+    Grafik dihasilkan oleh program \texttt{vehicle\_tracking.py}.}
     \label{fig:report}
 \end{figure}
 
