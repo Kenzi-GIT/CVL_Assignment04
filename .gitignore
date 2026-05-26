@@ -29,16 +29,18 @@ env/
 Thumbs.db
 .DS_Store
 
-# Dataset (large files - download separately)
+# Dataset — file besar, download dari Kaggle
+# https://www.kaggle.com/datasets/smeschke/pedestrian-dataset
 dataset/*.mp4
 dataset/*.avi
 dataset/*.png
 dataset/*.jpg
 
-# Output videos bisa di-push ke GitHub agar reviewer bisa lihat hasil
-# (uncomment baris di bawah jika ingin ignore)
-# output/*.mp4
-# output/*.png
+# Output video (ukuran besar)
+output/*.mp4
+
+# Output gambar DISIMPAN agar reviewer bisa melihat hasil
+# output/*.png  <- TIDAK di-ignore
 
 # LaTeX temporary files
 report/*.aux
@@ -48,3 +50,4 @@ report/*.toc
 report/*.synctex.gz
 report/*.fls
 report/*.fdb_latexmk
+report/*.pdf

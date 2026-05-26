@@ -1,238 +1,282 @@
 """
-Algoritma Tracking - Implementasi Whitebox dari Nol
-====================================================
+Algoritma Pelacakan Pejalan Kaki - Implementasi Whitebox
+=========================================================
 Kenji Ratanaputra | 24/534421/PA/22664
 Penglihatan Komputer Analisis Citra - UGM
 
-Semua fungsi inti ditulis secara manual menggunakan NumPy.
-TIDAK menggunakan cv2.matchTemplate() atau cv2.calcOpticalFlowPyrLK().
+Semua fungsi inti ditulis MANUAL menggunakan NumPy saja.
+Tidak menggunakan cv2.matchTemplate() / cv2.calcOpticalFlowPyrLK().
 """
 
 import numpy as np
+import csv
 from dataclasses import dataclass, field
 from typing import List, Tuple
 
 
 # ============================================================
-# DATACLASS: Wadah Hasil Tracking
+# HELPER: Load Ground Truth dari CSV (x,y,w,h per baris)
+# ============================================================
+def muat_ground_truth(path_csv: str) -> List[Tuple[int,int,int,int]]:
+    """
+    Baca file CSV berformat: x,y,w,h (satu baris per frame).
+    Baris header (non-angka) diabaikan otomatis.
+
+    Args:
+        path_csv: Path ke file .csv ground truth
+    Returns:
+        List of (x, y, w, h) per frame
+    """
+    hasil = []
+    with open(path_csv, newline='') as f:
+        reader = csv.reader(f)
+        for baris in reader:
+            if len(baris) < 4:
+                continue
+            try:
+                x, y, w, h = int(baris[0]), int(baris[1]), int(baris[2]), int(baris[3])
+                hasil.append((x, y, w, h))
+            except ValueError:
+                continue   # skip header atau baris kosong
+    return hasil
+
+
+# ============================================================
+# HELPER: Evaluasi IoU per frame vs ground truth
+# ============================================================
+def evaluasi_iou(daftar_bbox: list, ground_truth: list) -> List[float]:
+    """
+    Hitung IoU antara setiap prediksi bbox dan ground truth yang sesuai.
+
+    Args:
+        daftar_bbox : Hasil prediksi tracker [(x,y,w,h), ...]
+        ground_truth: Ground truth [(x,y,w,h), ...]
+    Returns:
+        List IoU per frame (0.0 jika tidak ada GT untuk frame tersebut)
+    """
+    iou_list = []
+    n = min(len(daftar_bbox), len(ground_truth))
+    for i in range(n):
+        iou_list.append(hitung_iou(daftar_bbox[i], ground_truth[i]))
+    return iou_list
+
+
+
+# ============================================================
+# DATACLASS: Wadah Hasil Pelacakan
 # ============================================================
 @dataclass
-class HasilTracking:
-    """Wadah untuk menyimpan semua hasil dari satu sesi tracking."""
-    nama_metode: str
+class HasilPelacakan:
+    """Wadah untuk menyimpan semua hasil dari satu sesi pelacakan."""
+    nama_metode:   str
     daftar_posisi: List[Tuple] = field(default_factory=list)
     daftar_bbox:   List[Tuple] = field(default_factory=list)
     daftar_fps:    List[float] = field(default_factory=list)
     daftar_status: List[bool]  = field(default_factory=list)
 
-    def tambah(self, posisi, bbox, fps, berhasil):
+    def tambah(self, posisi, bbox, fps, berhasil: bool):
         self.daftar_posisi.append(posisi)
         self.daftar_bbox.append(bbox)
         self.daftar_fps.append(fps)
         self.daftar_status.append(berhasil)
 
     @property
-    def rata_fps(self):
+    def rata_fps(self) -> float:
         return float(np.mean(self.daftar_fps)) if self.daftar_fps else 0.0
 
     @property
-    def tingkat_keberhasilan(self):
+    def tingkat_keberhasilan(self) -> float:
         if not self.daftar_status:
             return 0.0
         return sum(self.daftar_status) / len(self.daftar_status) * 100.0
 
 
 # ============================================================
-# WHITEBOX FUNCTION 1: Gradien Sobel - Konvolusi Manual
+# WHITEBOX 1: Gradien Sobel — Konvolusi Manual 3×3
 # ============================================================
-def hitung_gradien_sobel(citra):
+def hitung_gradien_sobel(citra: np.ndarray):
     """
-    Hitung gradien spasial Ix dan Iy menggunakan kernel Sobel secara MANUAL.
+    Hitung gradien spasial Ix dan Iy menggunakan kernel Sobel MANUAL.
 
-    Kernel Sobel:
+    Kernel:
         Kx = [[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]]
-        Ky = Kx transpos
+        Ky = Kx^T
+
+    Digunakan untuk membangun matriks A pada persamaan Lucas-Kanade:
+        A = [Ix, Iy] per piksel dalam jendela K×K
 
     Args:
-        citra (np.ndarray): Citra grayscale 2D
+        citra: Citra grayscale float64 (H × W)
     Returns:
-        tuple: (Ix, Iy) — array gradien bertipe float64
+        Ix, Iy: Array gradien horizontal dan vertikal (float64)
     """
-    kernel_x = np.array([[-1, 0, 1],
-                          [-2, 0, 2],
-                          [-1, 0, 1]], dtype=np.float64)
-    kernel_y = kernel_x.T
+    Kx = np.array([[-1, 0, 1],
+                   [-2, 0, 2],
+                   [-1, 0, 1]], dtype=np.float64)
+    Ky = Kx.T
 
-    img = citra.astype(np.float64)
-    padded = np.pad(img, pad_width=1, mode='reflect')
-    h, w = citra.shape[:2]
-
-    Ix = np.zeros((h, w), dtype=np.float64)
-    Iy = np.zeros((h, w), dtype=np.float64)
+    img    = citra.astype(np.float64)
+    pad    = np.pad(img, 1, mode='reflect')
+    h, w   = citra.shape[:2]
+    Ix     = np.zeros((h, w), dtype=np.float64)
+    Iy     = np.zeros((h, w), dtype=np.float64)
 
     for di in range(3):
         for dj in range(3):
-            irisan = padded[di:di + h, dj:dj + w]
-            Ix += kernel_x[di, dj] * irisan
-            Iy += kernel_y[di, dj] * irisan
+            irisan = pad[di:di+h, dj:dj+w]
+            Ix    += Kx[di, dj] * irisan
+            Iy    += Ky[di, dj] * irisan
 
     return Ix, Iy
 
 
 # ============================================================
-# WHITEBOX FUNCTION 2: SSD — Sum of Squared Difference
+# WHITEBOX 2: SSD — Sum of Squared Difference (Sliding Window)
 # ============================================================
-def hitung_ssd(template, area_pencarian):
+def hitung_ssd(template: np.ndarray, area_pencarian: np.ndarray) -> np.ndarray:
     """
-    Hitung peta SSD antara template dan area pencarian secara MANUAL.
+    Hitung peta kemiripan SSD antara template dan area pencarian secara MANUAL.
 
-    Rumus (Topik 08, hal 14-17):
-        SSD(i, j) = sum_{x,y} [ I(x+i, y+j) - T(x, y) ]^2
+    Rumus (Topik 08):
+        SSD(i, j) = Σ_{x,y} [ I(x+i, y+j) - T(x, y) ]²
 
-    Nilai SSD terkecil = posisi kecocokan terbaik.
+    Nilai SSD TERKECIL = posisi kecocokan terbaik.
+    Cocok untuk pejalan kaki karena mencocokkan penampilan fisik (pakaian, postur).
 
     Args:
-        template (np.ndarray): Potongan gambar template (h x w)
-        area_pencarian (np.ndarray): Area pencarian yang lebih besar (H x W)
+        template      : Patch pejalan kaki (h × w, float64)
+        area_pencarian: Area lokal di sekitar posisi terakhir (H × W, float64)
     Returns:
-        np.ndarray: Peta SSD berukuran (H-h+1) x (W-w+1)
+        peta_ssd: Response map berukuran (H-h+1) × (W-w+1)
     """
-    T = template.astype(np.float64)
-    S = area_pencarian.astype(np.float64)
-
+    T  = template.astype(np.float64)
+    S  = area_pencarian.astype(np.float64)
     th, tw = T.shape[:2]
     sh, sw = S.shape[:2]
 
-    baris_hasil = sh - th + 1
-    kolom_hasil = sw - tw + 1
+    baris = sh - th + 1
+    kolom = sw - tw + 1
 
-    if baris_hasil <= 0 or kolom_hasil <= 0:
+    if baris <= 0 or kolom <= 0:
         return np.array([[float('inf')]])
 
-    peta_ssd = np.zeros((baris_hasil, kolom_hasil), dtype=np.float64)
+    peta = np.zeros((baris, kolom), dtype=np.float64)
+    for i in range(baris):
+        for j in range(kolom):
+            patch    = S[i:i+th, j:j+tw]
+            peta[i, j] = np.sum((patch - T) ** 2)
 
-    for i in range(baris_hasil):
-        for j in range(kolom_hasil):
-            patch = S[i:i + th, j:j + tw]
-            peta_ssd[i, j] = np.sum((patch - T) ** 2)
-
-    return peta_ssd
+    return peta
 
 
 # ============================================================
-# WHITEBOX FUNCTION 3: IoU — Intersection over Union
+# WHITEBOX 3: IoU — Intersection over Union
 # ============================================================
-def hitung_iou(bbox_a, bbox_b):
+def hitung_iou(bbox_a: tuple, bbox_b: tuple) -> float:
     """
-    Hitung Intersection over Union (IoU) antara dua bounding box.
+    Hitung IoU antara dua bounding box (x, y, w, h).
 
-    Digunakan untuk deteksi drift pada optical flow tracker:
-    jika IoU terlalu kecil berarti pergeseran tidak wajar.
+    Digunakan sebagai perlindungan anti-drift pada LK tracker:
+    jika kandidat bbox bergeser terlalu jauh → IoU rendah → tolak.
 
     Args:
         bbox_a, bbox_b: tuple (x, y, w, h)
     Returns:
-        float: Nilai IoU antara 0 dan 1
+        float: Nilai IoU ∈ [0, 1]
     """
     ax, ay, aw, ah = bbox_a
     bx, by, bw, bh = bbox_b
 
-    ix1 = max(ax, bx)
-    iy1 = max(ay, by)
-    ix2 = min(ax + aw, bx + bw)
-    iy2 = min(ay + ah, by + bh)
+    ix1 = max(ax, bx);          iy1 = max(ay, by)
+    ix2 = min(ax + aw, bx + bw); iy2 = min(ay + ah, by + bh)
 
-    luas_irisan = max(0, ix2 - ix1) * max(0, iy2 - iy1)
-    luas_gabungan = aw * ah + bw * bh - luas_irisan
+    irisan   = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    gabungan = aw * ah + bw * bh - irisan
 
-    return luas_irisan / luas_gabungan if luas_gabungan > 0 else 0.0
+    return irisan / gabungan if gabungan > 0 else 0.0
 
 
 # ============================================================
-# WHITEBOX FUNCTION 4: Lucas-Kanade Optical Flow (Single-Scale)
+# WHITEBOX 4: Lucas-Kanade Optical Flow (Single-Scale, Manual)
 # ============================================================
-def optical_flow_lucas_kanade(frame_sebelum, frame_sekarang, titik_fitur,
-                               ukuran_jendela=5):
+def optical_flow_lucas_kanade(frame_lama: np.ndarray,
+                               frame_baru: np.ndarray,
+                               titik_fitur: np.ndarray,
+                               ukuran_jendela: int = 7) -> tuple:
     """
-    Estimasi optical flow per titik menggunakan metode Lucas-Kanade MANUAL.
+    Estimasi optical flow per titik fitur menggunakan Lucas-Kanade MANUAL.
 
-    3 Asumsi Dasar (Topik 10, hal 22-43):
-    1. Brightness Constancy: I(x,y,t) = I(x+u, y+v, t+1)
-    2. Small Motion      : perpindahan (u,v) kecil antar frame
-    3. Spatial Coherence : piksel tetangga bergerak serupa (jendela KxK)
+    Tiga Asumsi (Topik 10):
+    1. Brightness Constancy : I(x,y,t) = I(x+u, y+v, t+1)
+    2. Small Motion         : (u,v) kecil sehingga bisa diaproksimasi linier
+    3. Spatial Coherence    : piksel dalam jendela K×K bergerak serupa
 
-    Persamaan Least Squares (A^T A d = A^T b):
+    Dari asumsi tersebut, turunan Taylor menghasilkan:
+        Ix·u + Iy·v + It = 0
 
-        [u]   [ sum(Ix^2)    sum(Ix*Iy) ]^{-1}   [ -sum(Ix*It) ]
-        [v] = [ sum(Ix*Iy)  sum(Iy^2)  ]       * [ -sum(Iy*It) ]
+    Dengan jendela K×K (overconstrained), selesaikan Least Squares:
+        A^T A · d = A^T b
+
+        [u]   [Σ Ix²    Σ IxIy]⁻¹   [-Σ Ix·It]
+        [v] = [Σ IxIy   Σ Iy² ]   × [-Σ Iy·It]
+
+    Invers matriks 2×2 dihitung MANUAL (bukan np.linalg.inv).
 
     Args:
-        frame_sebelum  : Frame t grayscale (np.ndarray)
-        frame_sekarang : Frame t+1 grayscale (np.ndarray)
-        titik_fitur    : Array titik (N, 1, 2) atau (N, 2)
-        ukuran_jendela : Ukuran jendela KxK (default 5)
+        frame_lama    : Frame t, grayscale (H × W)
+        frame_baru    : Frame t+1, grayscale (H × W)
+        titik_fitur   : Array titik fitur (N, 1, 2) float32
+        ukuran_jendela: Ukuran jendela K×K (default 7)
     Returns:
         titik_baru (N, 1, 2), status (N, 1) — 1=berhasil, 0=gagal
     """
-    setengah_jendela = ukuran_jendela // 2
-    h, w = frame_sebelum.shape[:2]
+    setengah = ukuran_jendela // 2
+    H, W     = frame_lama.shape[:2]
 
-    # Hitung gradien spasial (Ix, Iy) pada frame sebelumnya
-    Ix, Iy = hitung_gradien_sobel(frame_sebelum)
+    Ix, Iy   = hitung_gradien_sobel(frame_lama)
+    It       = frame_baru.astype(np.float64) - frame_lama.astype(np.float64)
 
-    # Gradien temporal (It = selisih antar frame)
-    It = frame_sekarang.astype(np.float64) - frame_sebelum.astype(np.float64)
+    pts      = titik_fitur.reshape(-1, 2)
+    N        = len(pts)
+    titik_baru = np.zeros((N, 1, 2), dtype=np.float32)
+    status     = np.zeros((N, 1),    dtype=np.uint8)
 
-    pts = titik_fitur.reshape(-1, 2)
-    jumlah_titik = len(pts)
-    titik_baru = np.zeros((jumlah_titik, 1, 2), dtype=np.float32)
-    status = np.zeros((jumlah_titik, 1), dtype=np.uint8)
-
-    for k in range(jumlah_titik):
+    for k in range(N):
         px = int(round(pts[k, 0]))
         py = int(round(pts[k, 1]))
 
-        # Abaikan titik di dekat tepi citra
-        if (py - setengah_jendela < 0 or
-                py + setengah_jendela >= h or
-                px - setengah_jendela < 0 or
-                px + setengah_jendela >= w):
+        # Titik terlalu dekat tepi — lewati
+        if (py - setengah < 0 or py + setengah >= H or
+                px - setengah < 0 or px + setengah >= W):
             titik_baru[k, 0] = pts[k]
             continue
 
-        # Ekstrak jendela lokal KxK di sekitar titik fitur
-        atas  = py - setengah_jendela
-        bawah = py + setengah_jendela + 1
-        kiri  = px - setengah_jendela
-        kanan = px + setengah_jendela + 1
+        a  = py - setengah;  b = py + setengah + 1
+        c  = px - setengah;  d = px + setengah + 1
 
-        jendela_ix = Ix[atas:bawah, kiri:kanan]
-        jendela_iy = Iy[atas:bawah, kiri:kanan]
-        jendela_it = It[atas:bawah, kiri:kanan]
+        jIx = Ix[a:b, c:d];  jIy = Iy[a:b, c:d];  jIt = It[a:b, c:d]
 
-        # Bangun matriks second-moment A^T A
-        sum_ix2  = np.sum(jendela_ix * jendela_ix)
-        sum_iy2  = np.sum(jendela_iy * jendela_iy)
-        sum_ixiy = np.sum(jendela_ix * jendela_iy)
+        # Bangun A^T A
+        s_ix2  = np.sum(jIx * jIx)
+        s_iy2  = np.sum(jIy * jIy)
+        s_ixiy = np.sum(jIx * jIy)
 
-        # Hitung determinan untuk cek invertibilitas
-        det = sum_ix2 * sum_iy2 - sum_ixiy * sum_ixiy
-        if abs(det) < 1e-6:
-            # Matriks tidak invertibel (bukan corner yang baik)
+        det = s_ix2 * s_iy2 - s_ixiy ** 2
+        if abs(det) < 1e-6:           # tidak invertibel → bukan corner
             titik_baru[k, 0] = pts[k]
             continue
 
-        # Bangun vektor A^T b
-        sum_ixit = np.sum(jendela_ix * jendela_it)
-        sum_iyit = np.sum(jendela_iy * jendela_it)
+        # Bangun A^T b
+        s_ixit = np.sum(jIx * jIt)
+        s_iyit = np.sum(jIy * jIt)
 
-        # Selesaikan sistem: invers manual matriks 2x2
-        inv_det = 1.0 / det
-        u = inv_det * ( sum_iy2 * (-sum_ixit) - sum_ixiy * (-sum_iyit))
-        v = inv_det * (-sum_ixiy * (-sum_ixit) + sum_ix2  * (-sum_iyit))
+        # Invers 2×2 manual → [u, v]
+        inv = 1.0 / det
+        u   =  inv * ( s_iy2  * (-s_ixit) - s_ixiy * (-s_iyit))
+        v   =  inv * (-s_ixiy * (-s_ixit) + s_ix2  * (-s_iyit))
 
         titik_baru[k, 0, 0] = pts[k, 0] + u
         titik_baru[k, 0, 1] = pts[k, 1] + v
-        status[k, 0] = 1
+        status[k, 0]        = 1
 
     return titik_baru, status

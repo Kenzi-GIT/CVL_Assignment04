@@ -1,21 +1,20 @@
-# Pelacakan Objek pada Video — CVL Assignment 04
+# Pelacakan Pejalan Kaki — CVL Assignment 04
 
 **Kenji Ratanaputra | 24/534421/PA/22664**  
 Penglihatan Komputer Analisis Citra — Universitas Gadjah Mada
 
 ---
 
-## Tentang
+## Deskripsi
 
-Implementasi **whitebox** dari dua metode pelacakan objek pada video lalu lintas:
+Implementasi **whitebox** dua algoritma pelacakan objek klasik untuk melacak pejalan kaki pada video persimpangan jalan:
 
-| Metode | Fungsi Inti | Whitebox? |
-|--------|-------------|-----------|
-| Template Matching | `hitung_ssd()` — SSD sliding window manual | ✅ NumPy |
-| Optical Flow | `optical_flow_lucas_kanade()` — LK solver manual | ✅ NumPy |
+| Metode | Pendekatan | Library Inti |
+|--------|-----------|-------------|
+| Template Matching (SSD) | *Appearance-based* | NumPy (manual) |
+| Optical Flow (Lucas-Kanade) | *Motion-based* | NumPy (manual) |
 
-> **Whitebox** = semua logika inti ditulis dari nol menggunakan NumPy.  
-> OpenCV **hanya** digunakan untuk I/O video dan visualisasi.
+> **Whitebox** berarti seluruh logika inti (SSD sliding window, LK solver, gradien Sobel, IoU) diimplementasikan **dari nol menggunakan NumPy** — tanpa `cv2.matchTemplate()` atau `cv2.calcOpticalFlowPyrLK()`.
 
 ---
 
@@ -23,46 +22,60 @@ Implementasi **whitebox** dari dua metode pelacakan objek pada video lalu lintas
 
 ```
 CVL_Assignment04/
-├── vehicle_tracking.py      # Program utama
+├── pedestrian_tracking.py      # Pipeline utama (SSD + LK + komparasi)
 ├── src/
-│   └── algoritma_tracking.py  # Fungsi whitebox (SSD, LK, Sobel, IoU)
-├── report/
-│   └── laporan_tracking.tex   # Laporan LaTeX (Bahasa Indonesia)
-├── dataset/                   # Video input (unduh dari Kaggle)
-├── output/                    # Hasil tracking (otomatis dibuat)
+│   └── algoritma_tracking.py  # Fungsi whitebox inti
+├── dataset/                    # Taruh video + CSV di sini (lihat setup)
+│   ├── fourway.mp4
+│   └── fourway.csv
+├── output/                     # Hasil tracking (auto-generated)
+│   ├── grafik_perbandingan.png
 │   ├── pelacakan_template.mp4
 │   ├── pelacakan_optflow.mp4
-│   ├── pelacakan_komparasi.mp4
-│   └── grafik_perbandingan.png
-├── requirements.txt
-└── .gitignore
+│   └── pelacakan_komparasi.mp4
+└── report/
+    ├── report.md               # Laporan lengkap (Bahasa Indonesia)
+    └── laporan_tracking.tex    # Versi LaTeX
 ```
 
 ---
 
-## Cara Menjalankan
+## Setup & Cara Jalankan
 
+### 1. Install dependencies
 ```bash
-pip install -r requirements.txt
-python vehicle_tracking.py
+pip install numpy opencv-python matplotlib
 ```
 
-Dataset video diletakkan di `dataset/video.mp4`.  
-Untuk memilih ROI secara interaktif, ubah `"roi_interaktif": True` di `KONFIGURASI`.
+### 2. Download dataset
+Unduh dari Kaggle: https://www.kaggle.com/datasets/smeschke/pedestrian-dataset  
+Copy file berikut ke folder `dataset/`:
+- `fourway.mp4`
+- `fourway.csv`
 
----
+### 3. Jalankan tracking
+```bash
+python pedestrian_tracking.py
+```
 
-## Dataset
-
-Video lalu lintas dari [Kaggle](https://www.kaggle.com/).  
-File video tidak disertakan di repositori (ukuran terlalu besar).
+Output tersimpan otomatis di folder `output/`.
 
 ---
 
 ## Hasil
 
-| Metrik | Template (SSD) | Optical Flow (LK) |
-|--------|---------------|-------------------|
-| FPS Rata-rata | 4.0 | 8.3 |
-| Keberhasilan | 100% | 100% |
-| Frame diproses | 200 | 200 |
+| Metrik | Template SSD | Optical Flow LK |
+|--------|-------------|-----------------|
+| FPS Rata-rata | ~1.0 | ~4.8 |
+| Tingkat Keberhasilan | ~31% | ~100% |
+| IoU Rata-rata (vs GT) | ~0.033 | ~0.047 |
+
+![Grafik Perbandingan](output/grafik_perbandingan.png)
+
+---
+
+## Referensi Algoritma
+
+- **SSD**: `SSD(i,j) = Σ[I(x+i,y+j) - T(x,y)]²`
+- **LK**: `A^T A · [u,v]^T = A^T b` (inversi 2×2 manual)
+- **IoU**: `IoU = Area(∩) / Area(∪)`
