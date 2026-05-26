@@ -2,18 +2,25 @@
 
 ## Template-Based Tracking vs Optical Flow (Lucas-Kanade)
 
-Implementasi **whitebox** dari dua metode object tracking pada video data:
+Implementasi **whitebox** dari dua metode object tracking pada video data (traffic/vehicle).
 
-1. **Template-Based Tracking** — menggunakan Normalized Cross-Correlation (NCC) yang diimplementasikan dari nol
-2. **Optical Flow Tracking** — menggunakan metode Lucas-Kanade (single-scale) yang diimplementasikan dari nol
+### Metode yang Diimplementasikan
+
+1. **Template-Based Tracking** — menggunakan Sum of Squared Difference (SSD) yang diimplementasikan dari nol (sliding window search manual)
+2. **Optical Flow Tracking** — menggunakan metode Lucas-Kanade (single-scale) yang diimplementasikan dari nol (least-squares solver manual)
 
 ### ⚠️ Whitebox Implementation
-Semua core algorithm diimplementasikan secara manual menggunakan **NumPy saja**, tanpa menggunakan fungsi bawaan OpenCV seperti `cv2.matchTemplate()`, `cv2.calcOpticalFlowPyrLK()`, atau `cv2.goodFeaturesToTrack()`.
 
-OpenCV hanya digunakan untuk:
-- Membaca/menulis video (`VideoCapture`, `VideoWriter`)
-- Menggambar overlay (`rectangle`, `putText`, `circle`, `line`)
-- Konversi warna untuk visualisasi
+Core algorithm diimplementasikan secara **manual menggunakan NumPy**:
+- `compute_ssd()` — Sliding window SSD manual (menggantikan `cv2.matchTemplate()`)
+- `lucas_kanade_flow()` — LK optical flow solver manual (menggantikan `cv2.calcOpticalFlowPyrLK()`)
+- `compute_gradients()` — Sobel gradient manual
+
+OpenCV digunakan untuk:
+- I/O video (`VideoCapture`, `VideoWriter`)
+- Visualisasi (`rectangle`, `putText`, `circle`, `line`)
+- Deteksi fitur awal (`goodFeaturesToTrack` — diizinkan per instruksi)
+- ROI selection (`selectROI`)
 
 ### 📁 Struktur Folder
 ```
@@ -21,13 +28,13 @@ CVL_Assignment04/
 ├── README.md
 ├── requirements.txt
 ├── .gitignore
-├── dataset/                    # Video KITTI dari Kaggle
+├── dataset/                    # Video dari Kaggle
 ├── output/                     # Hasil tracking (auto-generated)
 │   ├── output_template.mp4
 │   ├── output_optflow.mp4
 │   ├── output_comparison.mp4
 │   └── tracking_report.png
-└── vehicle_tracking.ipynb      # Notebook utama
+└── vehicle_tracking.py         # Source code utama
 ```
 
 ### 🚀 Cara Menjalankan
@@ -36,31 +43,13 @@ CVL_Assignment04/
 # 1. Install dependencies
 pip install -r requirements.txt
 
-# 2. Download dataset KITTI dari Kaggle
-#    Letakkan video file di folder dataset/
+# 2. Download video dataset dari Kaggle → letakkan di folder dataset/
 
-# 3. Jalankan notebook
-jupyter notebook vehicle_tracking.ipynb
+# 3. Jalankan script
+python vehicle_tracking.py
 ```
 
 ### 📊 Dataset
-- **Source**: [Kaggle - KITTI Tracking Dataset](https://www.kaggle.com/)
-- **Type**: Traffic / Vehicle video
+- **Source**: Kaggle (Vehicle Detection / Traffic Video)
+- **Durasi**: 10-20 detik, pergerakan objek jelas
 - Video file tidak di-include di repository (terlalu besar)
-
-### 📝 Metode yang Diimplementasikan
-
-#### 1. Template Matching (NCC)
-- Normalized Cross-Correlation manual (NumPy)
-- Search window di sekitar posisi terakhir
-- Template update setiap N frame
-
-#### 2. Optical Flow (Lucas-Kanade)
-- Sobel gradient manual (NumPy)
-- Harris corner detection manual (NumPy)
-- Lucas-Kanade solver per-point manual (NumPy)
-- Single-scale (tanpa pyramid)
-- Anti-drift protection dengan IoU check
-
-### 📈 Hasil
-Lihat `output/tracking_report.png` untuk perbandingan kinerja kedua metode.
