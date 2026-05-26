@@ -1,10 +1,3 @@
-"""
-CVL Assignment 04 — Vehicle Tracking
-=====================================
-Template-Based Tracking (SSD) vs Optical Flow (Lucas-Kanade)
-Whitebox Implementation — core algorithms from scratch (NumPy only)
-"""
-
 import cv2
 import numpy as np
 import time
@@ -18,9 +11,9 @@ from core_tracking import (
 # ============================================================
 # KONFIGURASI
 # ============================================================
-VIDEO_PATH = "dataset/video.mp4"       # Ganti sesuai nama file video
-INITIAL_ROI = (300, 200, 80, 60)       # Default ROI (x, y, w, h)
-INTERACTIVE_ROI = True                  # True = pilih ROI manual
+VIDEO_PATH = "dataset/video.mp4"       
+INITIAL_ROI = (300, 200, 80, 60)       
+INTERACTIVE_ROI = False                 
 MAX_FRAMES = 200
 
 OUTPUT_TEMPLATE = "output/output_template.mp4"
