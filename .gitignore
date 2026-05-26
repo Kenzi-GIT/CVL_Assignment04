@@ -29,12 +29,12 @@ env/
 Thumbs.db
 .DS_Store
 
-# Dataset — file besar, download dari Kaggle
-# https://www.kaggle.com/datasets/smeschke/pedestrian-dataset
-dataset/*.mp4
-dataset/*.avi
-dataset/*.png
-dataset/*.jpg
+# # Dataset — file besar, download dari Kaggle
+# # https://www.kaggle.com/datasets/smeschke/pedestrian-dataset
+# dataset/*.mp4
+# dataset/*.avi
+# dataset/*.png
+# dataset/*.jpg
 
 # Output video (ukuran besar)
 output/*.mp4
